@@ -5,11 +5,20 @@ Clicks go through the circle, so you can keep using the PC as usual.
 
 1. Install 64-bit [Python](https://www.python.org/downloads/) if you don't have it.
 2. Double-click `run.bat`. The first start installs what it needs.
-3. Follow the dot with your eyes (about 30 seconds). The circle then appears.
+3. Press **Calibrate** and follow the dot with your eyes. The circle then appears.
+
+In the window you can:
+
+- **Calibration length**: longer uses more dots and is usually more accurate. The window shows the
+  average error afterwards, so you can compare.
+- **Correct**: if the circle is off somewhere, press it, move the mouse to a spot, look at the pointer
+  and click. Repeat in different places if needed. A new calibration starts without corrections.
+- **Steadiness**: higher is calmer but slower to follow.
 
 | Shortcut | |
 |---|---|
-| Ctrl+Shift+F9 | Calibrate again |
+| Ctrl+Shift+F8 | Correct |
+| Ctrl+Shift+F9 | Calibrate |
 | Ctrl+Shift+F10 | Quit |
 
 Webcam tracking is approximate: expect the circle to be near what you look at, not exactly on it.
