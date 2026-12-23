@@ -16,6 +16,6 @@ Webcam tracking is approximate: expect the circle to be near what you look at, n
 For the best result, light your face from the front, keep your head fairly still, and calibrate again
 if you move. It works on the main monitor. The video stays on your PC and is never saved.
 
-Options: `run.bat --camera 1` uses another camera, `run.bat --size 160` changes the circle size.
+Options: `run.bat --camera 1` uses camera number 1 if the wrong one is picked (they count from 0), `run.bat --size 160` changes the circle size.
 
 `face_landmarker.task` is Google's MediaPipe face model (Apache 2.0).

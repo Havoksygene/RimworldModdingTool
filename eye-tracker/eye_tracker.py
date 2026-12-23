@@ -6,6 +6,7 @@ Ctrl+Shift+F10 quit          (Esc also quits during calibration)
 import argparse
 import ctypes
 import math
+import os
 import sys
 import threading
 import time
@@ -13,6 +14,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox
 
+os.environ.setdefault("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS", "0")  # much faster camera start
 import cv2
 import mediapipe as mp
 import numpy as np
@@ -32,6 +34,10 @@ TARGETS = [(0.5, 0.5)] + [p for p in GRID if p != (0.5, 0.5)] + [
 SETTLE = 0.9    # seconds for the eyes to reach a new dot
 COLLECT = 1.0   # seconds of samples per dot
 MIN_SAMPLES = 10
+
+CAMERA_WAIT = 4.0  # seconds a camera gets to deliver its first picture
+BACKENDS = ([("DirectShow", cv2.CAP_DSHOW), ("Media Foundation", cv2.CAP_MSMF)]
+            if WINDOWS else [("default", cv2.CAP_ANY)])
 
 
 def face_features(landmarks, matrix, width, height):
@@ -107,6 +113,7 @@ class Camera(threading.Thread):
         self.index = index
         self.latest = (0.0, None)
         self.error = None
+        self.ready = False
         self.stopping = threading.Event()
 
     def run(self):
@@ -115,11 +122,47 @@ class Camera(threading.Thread):
         except Exception as e:
             self.error = str(e)
 
+    def _open(self):
+        """Find a camera that really delivers pictures, trying every number and backend."""
+        silent = set()
+        for name, backend in BACKENDS:
+            for index in range(5) if self.index is None else [self.index]:
+                for hd in (True, False):  # some cameras stop working when asked for 720p
+                    if self.stopping.is_set():
+                        return None
+                    cap = cv2.VideoCapture(index, backend)
+                    if not cap.isOpened():
+                        cap.release()
+                        break
+                    if hd:
+                        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+                        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+                    deadline = time.monotonic() + CAMERA_WAIT
+                    while time.monotonic() < deadline and not self.stopping.is_set():
+                        if cap.read()[0]:
+                            print(f"Using camera {index} ({name})", flush=True)
+                            return cap
+                        time.sleep(0.05)
+                    cap.release()
+                    silent.add(index)
+        if silent:
+            raise RuntimeError(
+                f"Found camera {', '.join(map(str, sorted(silent)))}, but it sends no picture.\n\n"
+                "Close other apps that may be using it (Discord, Teams, OBS, a browser), "
+                "open its privacy shutter, then try again.")
+        raise RuntimeError(
+            "No camera found.\n\n"
+            "1. Open the Windows Camera app. If it shows no picture either, the problem is the "
+            "camera, its cable or its driver.\n"
+            "2. In Windows Settings > Privacy & security > Camera, turn on 'Camera access' and "
+            "'Let desktop apps access your camera'.")
+
     def _loop(self):
-        cap = cv2.VideoCapture(self.index, cv2.CAP_DSHOW if WINDOWS else cv2.CAP_ANY)
+        cap = self._open()
+        if cap is None:
+            return
+        self.ready = True
         try:
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
             options = vision.FaceLandmarkerOptions(
                 base_options=BaseOptions(model_asset_buffer=MODEL.read_bytes()),
                 running_mode=vision.RunningMode.VIDEO,
@@ -131,10 +174,7 @@ class Camera(threading.Thread):
                     if not ok:
                         failures += 1
                         if failures > 30:
-                            raise RuntimeError(
-                                f"Can't read from camera {self.index}.\n\nCheck that it is plugged in, "
-                                "not used by another app, and allowed in Windows Settings > "
-                                "Privacy > Camera. Use --camera 1 to try another one.")
+                            raise RuntimeError("The camera stopped sending pictures.")
                         time.sleep(0.05)
                         continue
                     failures = 0
@@ -245,7 +285,9 @@ class App:
         r = 26 - 18 * progress
         c.create_oval(x - r, y - r, x + r, y + r, fill="#00d0ff", outline="")
         c.create_oval(x - 3, y - 3, x + 3, y + 3, fill="black", outline="")
-        if not face_visible:
+        if not self.camera.ready:
+            text = "Starting the camera...  this can take a moment"
+        elif not face_visible:
             text = "Looking for your face...  sit facing the camera, with light on your face"
         elif self.index == 0:
             text = "Look at the dot and follow it with your eyes.  Esc = quit"
@@ -300,7 +342,7 @@ class App:
 
 def main():
     parser = argparse.ArgumentParser(description="Shows a circle where you look.")
-    parser.add_argument("--camera", type=int, default=0, help="camera number (default 0)")
+    parser.add_argument("--camera", type=int, help="camera number (default: first one that works)")
     parser.add_argument("--size", type=int, default=110, help="circle size in pixels")
     args = parser.parse_args()
     if WINDOWS:
