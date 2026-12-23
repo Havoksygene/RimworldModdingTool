@@ -15,7 +15,8 @@ In the window you can:
   and click. Repeat in different places if needed. A new calibration starts without corrections.
 - **Circle**: choose the style (ring, bubble, glow or disc), color, opacity, size and thickness.
   These are remembered.
-- **Smoothness**: higher glides more softly but follows more slowly.
+- **Smoothness**: higher keeps the circle calmer and glides more softly, but it ignores
+  smaller eye movements and follows more slowly.
 
 | Shortcut | |
 |---|---|

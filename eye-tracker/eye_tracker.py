@@ -28,10 +28,16 @@ WINDOWS = sys.platform == "win32"
 SETTINGS = Path(__file__).with_name("settings.json")
 MODEL = Path(__file__).with_name("face_landmarker.task")
 
-# Face-mesh points per eye: image-left corner, image-right corner, upper lid, lower lid, iris centre
-EYES = ((33, 133, 159, 145, 468), (362, 263, 386, 374, 473))
+# Face-mesh points per eye: 5 for the iris, then 16 around the lids starting at one corner
+# (the lid points 0 and 8 are the corners, 4 and 12 the middle of the lower and upper lid).
+EYES = (
+    [468, 469, 470, 471, 472,
+     33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246],
+    [473, 474, 475, 476, 477,
+     362, 382, 381, 380, 374, 373, 390, 249, 263, 466, 388, 387, 386, 385, 384, 398])
+IRIS, LIDS = slice(0, 5), slice(5, 21)
 BLINK = 0.12  # lid gap / eye width below this counts as closed
-
+LOOK_SHAPES = slice(9, 23)  # MediaPipe's blink, look-direction, squint and wide-eye scores
 
 def grid(n):
     """n x n dots in a zigzag, as fractions of the screen."""
@@ -46,7 +52,7 @@ LENGTHS = {
     "Long (about 50 s)": grid(5),
     "Very long (about 1 min 40 s)": grid(5) + grid(5)[::-1],
 }
-DEFAULT_LENGTH = "Normal (about 35 s)"
+DEFAULT_LENGTH = "Long (about 50 s)"
 SETTLE = 0.9    # seconds for the eyes to reach a new dot
 COLLECT = 1.0   # seconds of samples per dot
 MIN_SAMPLES = 10
@@ -56,65 +62,114 @@ BACKENDS = ([("DirectShow", cv2.CAP_DSHOW), ("Media Foundation", cv2.CAP_MSMF)]
             if WINDOWS else [("default", cv2.CAP_ANY)])
 
 
-def face_features(landmarks, matrix, width, height):
-    """Numbers describing eye direction and head pose, or None during a blink."""
-    pts = np.array([(p.x * width, p.y * height) for p in landmarks])
-    eyes, gaps = [], []
-    for left, right, top, bottom, iris in EYES:
-        axis = pts[right] - pts[left]
-        size = np.linalg.norm(axis)
-        if size < 1:
-            return None
-        axis = axis / size
-        offset = (pts[iris] - (pts[left] + pts[right]) / 2) / size
-        eyes += [offset @ axis, offset @ np.array([-axis[1], axis[0]])]
-        gaps.append(np.linalg.norm(pts[top] - pts[bottom]) / size)
-    if max(gaps) < BLINK:
-        return None
-    r = np.asarray(matrix)
+def face_features(result, width, height):
+    """(numbers describing eye direction and head pose, how open the eyes are)."""
+    points = np.array([(p.x * width, p.y * height) for p in result.face_landmarks[0]])
+    eyes = [points[index] for index in EYES]
+    # Measure in a frame that turns and scales with the head: x runs from eye to eye.
+    centers = [(eye[5] + eye[13]) / 2 for eye in eyes]
+    across = centers[1] - centers[0]
+    size = np.linalg.norm(across)
+    across = across / size
+    down = np.array([-across[1], across[0]])
+    shape, gaps = [], []
+    for eye, center in zip(eyes, centers):
+        offset = (eye - center) / size
+        shape += [offset @ across, offset @ down]
+        gaps.append(np.linalg.norm(eye[9] - eye[17]) / np.linalg.norm(eye[5] - eye[13]))
+    r = np.asarray(result.facial_transformation_matrixes[0])
     yaw = math.atan2(r[0, 2], r[2, 2])
     pitch = math.asin(max(-1.0, min(1.0, -r[1, 2])))
     # Fixed scales, so a head kept still in calibration doesn't get huge weights.
-    return np.array([*(e / 0.05 for e in eyes), (sum(gaps) / 2 - 0.3) / 0.1,
-                     yaw / 0.2, pitch / 0.2,
-                     r[0, 3] / 10, r[1, 3] / 10, (r[2, 3] + 50) / 20])
+    head = [yaw / 0.2, pitch / 0.2, r[0, 3] / 10, r[1, 3] / 10, (r[2, 3] + 50) / 20]
+    looks = [s.score / 0.2 for s in result.face_blendshapes[0][LOOK_SHAPES]]
+    return np.concatenate([*(v / 0.02 for v in shape), head, looks]), sum(gaps) / 2
+
+
+class BlinkFilter:
+    """Says when the eyes are too closed to trust, including the frames right after a blink."""
+
+    def __init__(self):
+        self.history = deque(maxlen=15)
+        self.skip = 0
+
+    def __call__(self, openness):
+        self.history.append(openness)
+        if openness < BLINK or openness < 0.65 * np.median(self.history):
+            self.skip = 2
+            return True
+        self.skip -= 1
+        return self.skip >= 0
+
+
+def iris_position(features):
+    """Iris centre relative to the eyelids, averaged over both eyes: (n, 2)."""
+    shape = features[:, :84].reshape(-1, 2, 2, 21)  # sample, eye, x/y, point
+    return (shape[..., IRIS].mean(-1) - shape[..., LIDS].mean(-1)).mean(1)
 
 
 class GazeModel:
     """Ridge regression from face features to screen position (0..1)."""
 
-    def __init__(self, features, targets, ridge):
-        a = self._expand(np.asarray(features))
-        penalty = np.eye(a.shape[1]) * ridge * len(a)
-        penalty[0, 0] = 0
-        self.weights = np.linalg.solve(a.T @ a + penalty, a.T @ np.asarray(targets))
+    def __init__(self, features, targets, ridge, curved):
+        self.curved = curved  # also use squares of the iris position
+        iris = iris_position(features)
+        self.iris_mean, self.iris_scale = iris.mean(0), iris.std(0) / 2 + 1e-6
+        a = self._expand(features)
+        self.mean, self.target_mean = a.mean(0), targets.mean(0)
+        a = a - self.mean
+        self.weights = np.linalg.solve(a.T @ a + ridge * len(a) * np.eye(a.shape[1]),
+                                       a.T @ (targets - self.target_mean))
 
-    @staticmethod
-    def _expand(f):
-        x, y = (f[:, 0] + f[:, 2]) / 2, (f[:, 1] + f[:, 3]) / 2
-        return np.column_stack([np.ones(len(f)), f, x * x, y * y, x * y])
+    def _expand(self, f):
+        if not self.curved:
+            return f
+        x, y = ((iris_position(f) - self.iris_mean) / self.iris_scale).T
+        return np.column_stack([f, x * x, y * y, x * y])
 
     def predict(self, f):
-        return (self._expand(np.atleast_2d(f)) @ self.weights).squeeze()
+        return (self._expand(np.atleast_2d(f)) - self.mean) @ self.weights + self.target_mean
+
+
+class AverageModel:
+    """The mean of several models is steadier and more accurate than each alone."""
+
+    def __init__(self, models):
+        self.models = models
+
+    def predict(self, f):
+        return np.mean([m.predict(f) for m in self.models], axis=0).squeeze()
 
 
 def fit_gaze(features, targets, screen):
-    """Best model for the samples, and its average error in pixels.
+    """(model, average error, jitter), the last two in pixels.
 
-    The error is measured on dots the model was not trained on, so it is an honest estimate.
+    They are measured on dots the model was not trained on, so they are honest estimates.
     """
     features, targets = np.array(features), np.array(targets)
-    dots = np.unique(targets, axis=0)
-    best = (math.inf, None)
-    for ridge in (0.0003, 0.001, 0.003, 0.01, 0.03, 0.1):
-        errors = []
-        for dot in dots:
-            held_out = (targets == dot).all(axis=1)
-            model = GazeModel(features[~held_out], targets[~held_out], ridge)
-            guess = np.median(model.predict(features[held_out]).reshape(-1, 2), axis=0)
-            errors.append(np.linalg.norm((guess - dot) * screen))
-        best = min(best, (float(np.mean(errors)), ridge))
-    return GazeModel(features, targets, best[1]), best[0]
+    screen = np.array(screen)
+    dots = [(targets == dot).all(axis=1) for dot in np.unique(targets, axis=0)]
+
+    def dot_error(guesses):
+        return np.mean([np.linalg.norm((np.median(guesses[d], axis=0) - targets[d][0]) * screen)
+                        for d in dots])
+
+    models, all_guesses = [], []
+    for curved in (False, True):
+        best = (math.inf, None, None)
+        for ridge in (1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1):
+            guesses = np.empty_like(targets)
+            for d in dots:
+                guesses[d] = GazeModel(features[~d], targets[~d], ridge, curved).predict(features[d])
+            error = dot_error(guesses)
+            if error < best[0]:
+                best = (error, ridge, guesses)
+        models.append(GazeModel(features, targets, best[1], curved))
+        all_guesses.append(best[2])
+    guesses = np.mean(all_guesses, axis=0)
+    jitter = np.mean([np.linalg.norm((guesses[d] - guesses[d].mean(0)) * screen, axis=1).mean()
+                      for d in dots])
+    return AverageModel(models), float(dot_error(guesses)), float(jitter)
 
 
 class Corrections:
@@ -160,32 +215,39 @@ class Glide:
         return self.position
 
 
-class Smoother:
-    """One Euro filter: steady while you fixate, quick when your eyes jump."""
+class Fixation:
+    """Keeps the circle still while the eyes rest on something, and lets it go when they move.
+
+    Works in pixels. `jitter` is how much the tracking shakes for this user.
+    """
 
     def __init__(self):
-        self.set_steadiness(5)
-        self.value = None
+        self.jitter = 50.0
+        self.level = 6
+        self.reset()
 
-    def set_steadiness(self, level):
-        """1 = fast but shaky, 10 = calm but slow."""
-        factor = 2 ** ((5 - level) / 2)
-        self.min_cutoff, self.beta = 0.7 * factor, 2.5 * factor
+    def reset(self):
+        self.last, self.resting, self.shown = [], [], None
 
-    def __call__(self, value, now):
-        if self.value is None or now - self.time > 0.5:
-            self.value, self.speed, self.time = value, np.zeros(2), now
-            return value
-        dt = max(now - self.time, 1e-3)
-        self.time = now
-        self.speed += self._alpha(1.0, dt) * ((value - self.value) / dt - self.speed)
-        cutoff = self.min_cutoff + self.beta * np.linalg.norm(self.speed)
-        self.value = self.value + self._alpha(cutoff, dt) * (value - self.value)
-        return self.value
+    def __call__(self, gaze):
+        leave = (0.1 + 0.4 * self.level) * self.jitter   # further than this = the eyes moved
+        ignore = 0.13 * self.level * self.jitter         # smaller drifts are not shown at all
+        self.last = (self.last + [gaze])[-5:]
+        center = np.mean(self.resting, axis=0) if self.resting else gaze
+        if len(self.last) >= 3 and self._away(self.last[-3:], center) > 2 * leave:
+            self.resting = self.last[-2:]
+        elif len(self.last) == 5 and self._away(self.last, center) > leave:
+            self.resting = self.last[-4:]
+        else:
+            self.resting = (self.resting + [gaze])[-30:]
+        center = np.mean(self.resting, axis=0)
+        if self.shown is None or np.linalg.norm(center - self.shown) > ignore:
+            self.shown = center
+        return self.shown
 
     @staticmethod
-    def _alpha(cutoff, dt):
-        return 1 / (1 + 1 / (2 * math.pi * cutoff * dt))
+    def _away(samples, center):
+        return np.linalg.norm(np.median(samples, axis=0) - center)
 
 
 class Camera(threading.Thread):
@@ -249,8 +311,10 @@ class Camera(threading.Thread):
             options = vision.FaceLandmarkerOptions(
                 base_options=BaseOptions(model_asset_buffer=MODEL.read_bytes()),
                 running_mode=vision.RunningMode.VIDEO,
-                output_facial_transformation_matrixes=True)
+                output_facial_transformation_matrixes=True,
+                output_face_blendshapes=True)
             with vision.FaceLandmarker.create_from_options(options) as detector:
+                blinking = BlinkFilter()
                 start, last_ms, failures = time.monotonic(), -1, 0
                 while not self.stopping.is_set():
                     ok, frame = cap.read()
@@ -268,9 +332,9 @@ class Camera(threading.Thread):
                         mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), last_ms)
                     features = None
                     if result.face_landmarks:
-                        features = face_features(
-                            result.face_landmarks[0], result.facial_transformation_matrixes[0],
-                            frame.shape[1], frame.shape[0])
+                        features, openness = face_features(result, frame.shape[1], frame.shape[0])
+                        if blinking(openness):
+                            features = None
                     self.latest = (now, features)
         finally:
             cap.release()
@@ -428,7 +492,7 @@ class App:
         self.mode = "track"  # or "calibrate" / "correct"
         self.model, self.error = None, 0
         self.corrections = Corrections()
-        self.smooth = Smoother()
+        self.fixation = Fixation()
         self.glide = Glide()
         self.fade = 0.0  # 0 = circle hidden, 1 = fully shown
         self.last_tick = time.monotonic()
@@ -515,7 +579,7 @@ class App:
 
     def set_smoothness(self):
         level = self.look["smoothness"]
-        self.smooth.set_steadiness(level)
+        self.fixation.level = level
         self.glide.duration = 0.02 + 0.02 * level
 
     def pick_color(self):
@@ -589,7 +653,7 @@ class App:
         self.window.withdraw()
         self.shade.withdraw()
         self.hint.withdraw()
-        self.smooth.value = None
+        self.fixation.reset()
         self.mode, self.note = "track", note
 
     # ---- correction ----
@@ -660,8 +724,8 @@ class App:
         self.targets += [self.dots[self.index]] * len(points)
         self.index, self.point, self.point_start = self.index + 1, [], now
         if self.index == len(self.dots):
-            self.model, self.error = fit_gaze(self.features, self.targets,
-                                              (self.width, self.height))
+            self.model, self.error, self.fixation.jitter = fit_gaze(
+                self.features, self.targets, (self.width, self.height))
             self.corrections = Corrections()
             self.back_to_tracking()
 
@@ -710,7 +774,8 @@ class App:
             self.calibrate(now, fresh, features)
         elif self.mode == "track" and self.model is not None and fresh and features is not None:
             gaze = self.corrections.apply(self.model.predict(features))
-            target = np.clip(self.smooth(gaze, seen), 0, 1)
+            screen = np.array([self.width, self.height])
+            target = np.clip(self.fixation(gaze * screen) / screen, 0, 1)
             if self.fade == 0:
                 self.glide.jump(target)
             self.glide.target = target
