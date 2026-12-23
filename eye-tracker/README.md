@@ -36,3 +36,13 @@ if you move. It works on the main monitor. The video stays on your PC and is nev
 Option: `run.bat --camera 1` uses camera number 1 if the wrong one is picked (they count from 0).
 
 `face_landmarker.task` is Google's MediaPipe face model (Apache 2.0).
+
+## Two engines
+
+After calibrating, the app tests two ways of reading your eyes and keeps what works best for you:
+
+- **outlines**: the shape of the eyes and position of the irises, from MediaPipe.
+- **neural**: the pretrained network of [GazeFollower](https://github.com/GanchengZhu/GazeFollower),
+  which `run.bat` downloads from PyPI. It is licensed CC BY-NC-SA 4.0: **not for commercial use**.
+
+To use only the first one, run `.venv\Scripts\pip uninstall gazefollower`.

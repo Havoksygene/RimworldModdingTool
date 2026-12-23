@@ -8,6 +8,7 @@ Esc cancels a calibration or correction.
 """
 import argparse
 import ctypes
+import importlib.util
 import json
 import math
 import os
@@ -87,6 +88,87 @@ def face_features(result, width, height):
     return np.concatenate([*(v / 0.02 for v in shape), head, looks]), sum(gaps) / 2
 
 
+MESH = 103  # length of face_features(); anything after it comes from NeuralGaze
+
+
+class NeuralGaze:
+    """Optional second engine: the pretrained network of the GazeFollower project.
+
+    It looks at the pictures of the face and both eyes instead of at outlines. Only the network
+    file of the installed `gazefollower` package is used (license: CC BY-NC-SA 4.0).
+    """
+
+    @classmethod
+    def load(cls):
+        try:
+            package = importlib.util.find_spec("gazefollower")
+            if package is None:
+                raise ImportError("gazefollower is not installed")
+            network = Path(package.origin).parent / "res" / "model_weights" / "base.mnn"
+            engine = cls(network)
+            engine._run(*(np.zeros((n, n, 3), np.uint8) for n in (224, 112, 112)), np.zeros(12))
+            return engine
+        except Exception as e:
+            print(f"Neural engine not available, using eye outlines only: {e}", flush=True)
+            return None
+
+    def __init__(self, network):
+        import MNN
+        self.mnn = MNN
+        threads = max(1, min(4, (os.cpu_count() or 2) // 2))  # leave room for other programs
+        runtime = MNN.nn.create_runtime_manager(
+            ({"precision": "low", "backend": 0, "numThread": threads},))
+        self.net = MNN.nn.load_module_from_file(
+            str(network), ["face", "left", "right", "rect"], ["output_0"], runtime_manager=runtime)
+        self.boxes = None
+
+    def _run(self, face, left, right, rect):
+        inputs = []
+        for picture, size in ((face, 224), (left, 112), (right, 112)):
+            picture = cv2.resize(picture, (size, size)).astype(np.float32) / 255
+            if len(inputs) == 2:
+                picture = cv2.flip(picture, 1)  # the network expects the right eye mirrored
+            inputs.append((picture[None], (1, size, size, 3)))
+        variables = []
+        for data, shape in inputs:
+            variable = self.mnn.expr.placeholder(shape, self.mnn.expr.NHWC)
+            variable.write(np.ascontiguousarray(data))
+            variables.append(variable)
+        variable = self.mnn.expr.placeholder((1, 12))
+        variable.write(rect.reshape(1, 12).astype(np.float32))
+        output = self.net.onForward([*variables, variable])[0].read()
+        return np.array(output, dtype=float).ravel()
+
+    def __call__(self, rgb, landmarks):
+        """The network's features, or None if the face is partly outside the picture."""
+        height, width = rgb.shape[:2]
+        p = np.array([(q.x * width, q.y * height) for q in landmarks])
+        # Same crops as the network was trained with: x, y, width, height of face and eyes.
+        low, high = np.clip(p.min(0), 0, None), np.minimum(p.max(0), (width, height))
+        inset = ((high - low)[0] - (high - low)[1]) / 4
+        low, high = low + [inset, -inset], high + [-inset, inset]
+        boxes = [[*low, *(high - low)]]
+        padding = 0.2 * abs(p[362, 0] - p[133, 0])
+        for a, b in ((33, 133), (362, 263)):
+            left, w = p[a, 0] - padding, p[b, 0] - p[a, 0] + 2 * padding
+            boxes.append([left, (p[a, 1] + p[b, 1]) / 2 - 0.45 * w, w, 0.75 * w])
+        boxes = np.array(boxes)
+        if self.boxes is not None and np.abs(boxes - self.boxes).max() < 0.05 * width:
+            boxes = 0.5 * boxes + 0.5 * self.boxes  # steadier crops
+        self.boxes = boxes
+        pictures, rect = [], []
+        for i, (x, y, w, h) in enumerate(boxes.round().astype(int)):
+            if i == 0:  # the face may touch the border of the picture, the eyes may not
+                x, y, right, bottom = max(x, 0), max(y, 0), min(x + w, width), min(y + h, height)
+                w, h = right - x, bottom - y
+            if x < 0 or y < 0 or w < 5 or h < 5 or x + w > width or y + h > height:
+                self.boxes = None
+                return None
+            pictures.append(rgb[y:y + h, x:x + w])
+            rect += [w / width, h / height, x / width, y / height]
+        return self._run(*pictures, np.array(rect))
+
+
 class BlinkFilter:
     """Says when the eyes are too closed to trust, including the frames right after a blink."""
 
@@ -112,8 +194,11 @@ def iris_position(features):
 class GazeModel:
     """Ridge regression from face features to screen position (0..1)."""
 
-    def __init__(self, features, targets, ridge, curved):
-        self.curved = curved  # also use squares of the iris position
+    def __init__(self, features, targets, ridge, kind):
+        self.kind = kind  # "outline", "curved" (plus squares of the iris position) or "neural"
+        self.scale = 1
+        if kind == "neural":
+            self.scale = math.sqrt(features[:, MESH:].var(0).mean()) + 1e-9
         iris = iris_position(features)
         self.iris_mean, self.iris_scale = iris.mean(0), iris.std(0) / 2 + 1e-6
         a = self._expand(features)
@@ -123,7 +208,10 @@ class GazeModel:
                                        a.T @ (targets - self.target_mean))
 
     def _expand(self, f):
-        if not self.curved:
+        if self.kind == "neural":
+            return f[:, MESH:] / self.scale
+        f = f[:, :MESH]
+        if self.kind == "outline":
             return f
         x, y = ((iris_position(f) - self.iris_mean) / self.iris_scale).T
         return np.column_stack([f, x * x, y * y, x * y])
@@ -139,6 +227,7 @@ class AverageModel:
     """
 
     REACH = 0.15  # how far one offset point matters, as a fraction of the screen
+    report = ""   # how the engines compared
 
     def __init__(self, models, offsets=None):
         self.models, self.offsets = models, offsets
@@ -157,7 +246,7 @@ class AverageModel:
         return gaze + weight @ shifts / (weight.sum(1, keepdims=True) + 1)
 
 
-RIDGES = (1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1)
+RIDGES = (1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1)
 
 
 def held_out_guesses(a, targets, groups):
@@ -194,25 +283,41 @@ def fit_gaze(features, targets, groups, screen, use_offsets=False):
     def error(missed):
         return float(np.linalg.norm(missed * screen, axis=1).mean())
 
-    models, chosen = [], []
-    for curved in (False, True):
-        expanded = GazeModel(features, targets, 1, curved)._expand(features)
+    models, chosen = {}, {}
+    for kind in ("outline", "curved") + (("neural",) if features.shape[1] > MESH else ()):
+        expanded = GazeModel(features, targets, 1, kind)._expand(features)
         guesses = held_out_guesses(expanded, targets, groups)
         best = int(np.argmin([error(misses(g)) for g in guesses]))
-        models.append(GazeModel(features, targets, RIDGES[best], curved))
-        chosen.append(guesses[best])
-    guesses = np.mean(chosen, axis=0)
+        models[kind] = GazeModel(features, targets, RIDGES[best], kind)
+        chosen[kind] = guesses[best]
+    # Let the engines compete on this user's own eyes, alone and averaged.
+    teams = {"outlines": ["outline", "curved"]}
+    if "neural" in models:
+        teams.update({"neural": ["neural"], "both": ["outline", "curved", "neural", "neural"]})
+    results = {name: np.mean([chosen[k] for k in kinds], axis=0) for name, kinds in teams.items()}
+    scores = {name: error(misses(g)) for name, g in results.items()}
+    winner = min(scores, key=scores.get)
+    guesses = results[winner]
+    models = [models[k] for k in teams[winner]]
+    report = ""
+    if len(scores) > 1:
+        report = f"Using {winner} (" + ", ".join(f"{k} {v:.0f}" for k, v in scores.items()) + " px)."
+        print(report, flush=True)
     missed = misses(guesses)
     wobble = targets - guesses
     jitter = np.mean([np.linalg.norm((wobble[g] - wobble[g].mean(0)) * screen, axis=1).mean()
                       for g in groups])
     if not use_offsets:
-        return AverageModel(models), error(missed), float(jitter)
+        model = AverageModel(models)
+        model.report = report
+        return model, error(missed), float(jitter)
     points = np.array([np.median(guesses[g], axis=0) for g in groups])
     others = ~np.eye(len(points), dtype=bool)
     after = np.array([missed[i] + points[i] - AverageModel.shift(
         points[i:i + 1], points[others[i]], missed[others[i]])[0] for i in range(len(points))])
-    return AverageModel(models, (points, missed)), error(after), float(jitter)
+    model = AverageModel(models, (points, missed))
+    model.report = report
+    return model, error(after), float(jitter)
 
 
 def match_pointer(looks, path, model):
@@ -397,6 +502,7 @@ class Camera(threading.Thread):
                 output_face_blendshapes=True)
             with vision.FaceLandmarker.create_from_options(options) as detector:
                 blinking = BlinkFilter()
+                neural = NeuralGaze.load()
                 start, last_ms, failures = time.monotonic(), -1, 0
                 while not self.stopping.is_set():
                     ok, frame = cap.read()
@@ -417,6 +523,9 @@ class Camera(threading.Thread):
                         features, openness = face_features(result, frame.shape[1], frame.shape[0])
                         if blinking(openness):
                             features = None
+                        elif neural:
+                            extra = neural(rgb, result.face_landmarks[0])
+                            features = None if extra is None else np.append(features, extra)
                     self.latest = (now, features)
         finally:
             cap.release()
@@ -956,6 +1065,8 @@ class App:
             text = "Ready. Press Calibrate to begin."
         else:
             text = f"Tracking. Average error about {self.error:.0f} pixels."
+            if self.model.report:
+                text += f"\n{self.model.report}"
             if self.corrections.items:
                 text += f" Corrections: {len(self.corrections.items)}."
         text = f"{text}\n{self.note}"

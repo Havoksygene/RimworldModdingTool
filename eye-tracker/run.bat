@@ -1,6 +1,6 @@
 @echo off
 cd /d "%~dp0"
-if exist .venv\ready goto start
+if exist .venv\ready2 goto start
 
 where py >nul 2>nul
 if errorlevel 1 (
@@ -8,12 +8,15 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
-echo First start: installing, this takes a few minutes...
-py -3 -m venv .venv
+echo Installing, this takes a few minutes...
+if not exist .venv\Scripts\python.exe py -3 -m venv .venv
 if errorlevel 1 goto failed
 .venv\Scripts\python -m pip install -r requirements.txt
 if errorlevel 1 goto failed
-echo ok> .venv\ready
+rem Optional second engine. Without it the tracker still works.
+.venv\Scripts\python -m pip install --no-deps MNN==3.6.2 gazefollower==1.1.1
+if errorlevel 1 goto start
+echo ok> .venv\ready2
 
 :start
 .venv\Scripts\python eye_tracker.py %*
