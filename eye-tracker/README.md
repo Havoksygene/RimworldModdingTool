@@ -13,7 +13,9 @@ In the window you can:
   average error afterwards, so you can compare.
 - **Correct**: if the circle is off somewhere, press it, move the mouse to a spot, look at the pointer
   and click. Repeat in different places if needed. A new calibration starts without corrections.
-- **Steadiness**: higher is calmer but slower to follow.
+- **Circle**: choose the style (ring, bubble, glow or disc), color, opacity, size and thickness.
+  These are remembered.
+- **Smoothness**: higher glides more softly but follows more slowly.
 
 | Shortcut | |
 |---|---|
@@ -25,6 +27,6 @@ Webcam tracking is approximate: expect the circle to be near what you look at, n
 For the best result, light your face from the front, keep your head fairly still, and calibrate again
 if you move. It works on the main monitor. The video stays on your PC and is never saved.
 
-Options: `run.bat --camera 1` uses camera number 1 if the wrong one is picked (they count from 0), `run.bat --size 160` changes the circle size.
+Option: `run.bat --camera 1` uses camera number 1 if the wrong one is picked (they count from 0).
 
 `face_landmarker.task` is Google's MediaPipe face model (Apache 2.0).

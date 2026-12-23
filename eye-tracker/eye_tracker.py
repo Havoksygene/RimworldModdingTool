@@ -7,6 +7,7 @@ Esc cancels a calibration or correction.
 """
 import argparse
 import ctypes
+import json
 import math
 import os
 import sys
@@ -15,7 +16,7 @@ import time
 import tkinter as tk
 from collections import deque
 from pathlib import Path
-from tkinter import messagebox, ttk
+from tkinter import colorchooser, messagebox, ttk
 
 os.environ.setdefault("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS", "0")  # much faster camera start
 import cv2
@@ -24,6 +25,7 @@ import numpy as np
 from mediapipe.tasks.python import BaseOptions, vision
 
 WINDOWS = sys.platform == "win32"
+SETTINGS = Path(__file__).with_name("settings.json")
 MODEL = Path(__file__).with_name("face_landmarker.task")
 
 # Face-mesh points per eye: image-left corner, image-right corner, upper lid, lower lid, iris centre
@@ -135,6 +137,27 @@ class Corrections:
         distance = np.array([np.sum((raw - i[0]) ** 2) for i in self.items])
         weight = np.exp(-(distance - distance.min()) / (2 * self.REACH ** 2))
         return raw + weight @ np.array([i[1] for i in self.items]) / weight.sum()
+
+
+class Glide:
+    """Moves a point towards its target like a damped spring: no jumps, no overshoot."""
+
+    def __init__(self):
+        self.position = self.target = np.array([0.5, 0.5])
+        self.velocity = np.zeros(2)
+        self.duration = 0.12
+
+    def jump(self, target):
+        self.position, self.target, self.velocity = target, target, np.zeros(2)
+
+    def step(self, dt):
+        w = 2 / self.duration
+        offset = self.position - self.target
+        pull = (self.velocity + w * offset) * dt
+        decay = math.exp(-w * dt)
+        self.velocity = (self.velocity - w * pull) * decay
+        self.position = self.target + (offset + pull) * decay
+        return self.position
 
 
 class Smoother:
@@ -253,23 +276,173 @@ class Camera(threading.Thread):
             cap.release()
 
 
-class App:
-    KEY = "#010203"  # this colour is made fully transparent by Windows
+DEFAULTS = {"style": "Ring", "color": "#00d0ff", "opacity": 30, "size": 110, "thickness": 6,
+            "smoothness": 6}
+LIMITS = {"opacity": (5, 100), "size": (30, 400), "thickness": (1, 40), "smoothness": (1, 10)}
+STYLES = ("Ring", "Bubble", "Glow", "Disc")
 
-    def __init__(self, camera, size):
-        self.camera, self.size = camera, size
+
+def load_settings():
+    settings = dict(DEFAULTS)
+    try:
+        saved = json.loads(SETTINGS.read_text())
+        for key, (low, high) in LIMITS.items():
+            settings[key] = min(high, max(low, int(saved.get(key, settings[key]))))
+        if saved.get("style") in STYLES:
+            settings["style"] = saved["style"]
+        color = saved.get("color", "")
+        if len(color) == 7 and color[0] == "#":
+            int(color[1:], 16)
+            settings["color"] = color
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass  # no settings yet, or a damaged file: keep what was readable
+    return settings
+
+
+def circle_opacity(style, size, thickness):
+    """Opacity (0..1) of every pixel of the circle, with smooth edges."""
+    axis = np.arange(size) - (size - 1) / 2
+    d = np.hypot(axis[:, None], axis[None, :])
+    radius = size / 2 - 1
+    thickness = min(thickness, radius)
+    disc = np.clip(radius - d + 0.5, 0, 1)
+    ring = np.clip(thickness / 2 - np.abs(d - (radius - thickness / 2)) + 0.5, 0, 1)
+    if style == "Ring":
+        return ring
+    if style == "Bubble":
+        return np.maximum(ring, disc * (0.1 + 0.35 * np.minimum(d / radius, 1) ** 3))
+    if style == "Glow":
+        return np.clip(1 - (d / radius) ** 2, 0, 1) ** 2
+    return disc
+
+
+class WindowsCircle:
+    """A click-through window with real per-pixel transparency."""
+
+    class Blend(ctypes.Structure):
+        _fields_ = [(n, ctypes.c_ubyte) for n in ("op", "flags", "alpha", "format")]
+
+    class Point(ctypes.Structure):
+        _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+    class BitmapInfo(ctypes.Structure):
+        _fields_ = [("size", ctypes.c_uint32), ("width", ctypes.c_int32),
+                    ("height", ctypes.c_int32), ("planes", ctypes.c_uint16),
+                    ("bits", ctypes.c_uint16), ("rest", ctypes.c_uint32 * 7)]
+
+    def __init__(self, root):
+        ptr, num = ctypes.c_void_p, ctypes.c_int
+        self.user, self.gdi = ctypes.WinDLL("user32"), ctypes.WinDLL("gdi32")
+        for f, result, args in (
+                (self.user.CreateWindowExW, ptr, [ctypes.c_uint32, ctypes.c_wchar_p,
+                 ctypes.c_wchar_p, ctypes.c_uint32, num, num, num, num, ptr, ptr, ptr, ptr]),
+                (self.user.UpdateLayeredWindow, num,
+                 [ptr, ptr, ptr, ptr, ptr, ptr, ctypes.c_uint32, ptr, ctypes.c_uint32]),
+                (self.user.ShowWindow, num, [ptr, num]),
+                (self.user.SetWindowPos, num, [ptr, ptr, num, num, num, num, ctypes.c_uint32]),
+                (self.gdi.CreateCompatibleDC, ptr, [ptr]),
+                (self.gdi.CreateDIBSection, ptr, [ptr, ptr, ctypes.c_uint32, ptr, ptr,
+                                                  ctypes.c_uint32]),
+                (self.gdi.SelectObject, ptr, [ptr, ptr]),
+                (self.gdi.DeleteObject, num, [ptr])):
+            f.restype, f.argtypes = result, args
+        # LAYERED | TRANSPARENT (clicks pass through) | TOPMOST | TOOLWINDOW | NOACTIVATE, POPUP
+        self.hwnd = self.user.CreateWindowExW(0x80000 | 0x20 | 0x8 | 0x80 | 0x8000000, "Static",
+                                              "Gaze circle", 0x80000000, 0, 0, 1, 1,
+                                              None, None, None, None)
+        self.dc = self.gdi.CreateCompatibleDC(None)
+        self.bitmap = None
+        self.visible = False
+
+    def draw(self, look):
+        size = self.size = look["size"]
+        alpha = circle_opacity(look["style"], size, look["thickness"]) * look["opacity"] / 100
+        red, green, blue = (int(look["color"][i:i + 2], 16) for i in (1, 3, 5))
+        pixels = (alpha[..., None] * [blue, green, red, 255] + 0.5).astype(np.uint8).tobytes()
+        info = self.BitmapInfo(40, size, -size, 1, 32)
+        bits = ctypes.c_void_p()
+        bitmap = self.gdi.CreateDIBSection(self.dc, ctypes.byref(info), 0, ctypes.byref(bits),
+                                           None, 0)
+        if not bitmap:
+            return
+        ctypes.memmove(bits, pixels, len(pixels))
+        self.gdi.SelectObject(self.dc, bitmap)
+        if self.bitmap:
+            self.gdi.DeleteObject(self.bitmap)
+        self.bitmap = bitmap
+
+    def show(self, x, y, fade):
+        """Centre the circle on x, y; fade is 0 (gone) to 1."""
+        if fade <= 0:
+            if self.visible:
+                self.user.ShowWindow(self.hwnd, 0)
+                self.visible = False
+            return
+        place = self.Point(round(x - self.size / 2), round(y - self.size / 2))
+        self.user.UpdateLayeredWindow(
+            self.hwnd, None, ctypes.byref(place), ctypes.byref(self.Point(self.size, self.size)),
+            self.dc, ctypes.byref(self.Point(0, 0)), 0,
+            ctypes.byref(self.Blend(0, 0, round(255 * fade), 1)), 2)
+        if not self.visible:
+            self.user.ShowWindow(self.hwnd, 8)  # show without taking focus
+            # Back on top of other topmost windows; keep size and place, don't activate.
+            self.user.SetWindowPos(self.hwnd, -1, 0, 0, 0, 0, 0x1 | 0x2 | 0x10)
+            self.visible = True
+
+
+class SimpleCircle:
+    """Plain version for other systems."""
+
+    def __init__(self, root):
+        self.window = tk.Toplevel(root)
+        self.window.overrideredirect(True)
+        self.window.attributes("-topmost", True)
+        self.canvas = tk.Canvas(self.window, bg="black", highlightthickness=0)
+        self.canvas.pack()
+        self.window.withdraw()
+        self.visible = False
+
+    def draw(self, look):
+        size, edge = look["size"], look["thickness"]
+        self.size, self.opacity = size, look["opacity"] / 100
+        self.canvas.config(width=size, height=size)
+        self.canvas.delete("all")
+        self.canvas.create_oval(edge, edge, size - edge, size - edge, outline=look["color"],
+                                width=edge, fill="" if look["style"] == "Ring" else look["color"])
+
+    def show(self, x, y, fade):
+        if (fade > 0) != self.visible:
+            self.visible = fade > 0
+            (self.window.deiconify if self.visible else self.window.withdraw)()
+        if self.visible:
+            self.window.attributes("-alpha", self.opacity * fade)
+            self.window.geometry(f"+{round(x - self.size / 2)}+{round(y - self.size / 2)}")
+
+
+class App:
+    def __init__(self, camera):
+        self.camera = camera
+        self.look = load_settings()
         self.root = tk.Tk()
         self.width, self.height = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
         self.mode = "track"  # or "calibrate" / "correct"
         self.model, self.error = None, 0
         self.corrections = Corrections()
         self.smooth = Smoother()
+        self.glide = Glide()
+        self.fade = 0.0  # 0 = circle hidden, 1 = fully shown
+        self.last_tick = time.monotonic()
+        self.preview_until = 0.0
+        self.redraw = False
+        self.save_job = None
         self.recent = deque(maxlen=60)  # (time, features) of the last moments
         self.seen = self.last_face = 0.0
         self.keys_down = set()
         self.note = ""
         self._make_panel()
-        self._make_circle()
+        self.circle = (WindowsCircle if WINDOWS else SimpleCircle)(self.root)
+        self.circle.draw(self.look)
+        self.set_smoothness()
         self._make_calibration()
         self._make_correction()
         self.tick()
@@ -300,47 +473,89 @@ class App:
         self.clear_button = ttk.Button(f, text="Remove corrections", command=self.clear_corrections)
         self.clear_button.grid(row=4, columnspan=2, sticky="ew", pady=(4, 14))
 
-        ttk.Label(f, text="Circle size").grid(row=5, column=0, sticky="w")
-        size = ttk.Scale(f, from_=40, to=400, value=self.size, length=170,
-                         command=lambda v: self.set_size(int(float(v))))
-        size.grid(row=5, column=1, sticky="e")
-        ttk.Label(f, text="Steadiness").grid(row=6, column=0, sticky="w", pady=(6, 0))
-        ttk.Scale(f, from_=1, to=10, value=5, length=170,
-                  command=lambda v: self.smooth.set_steadiness(float(v))).grid(
-            row=6, column=1, sticky="e", pady=(6, 0))
+        box = ttk.LabelFrame(f, text="Circle", padding=10)
+        box.grid(row=5, columnspan=2, sticky="ew")
+        box.columnconfigure(1, weight=1)
+        ttk.Label(box, text="Style").grid(row=0, column=0, sticky="w")
+        self.style = tk.StringVar(value=self.look["style"])
+        styles = ttk.Combobox(box, textvariable=self.style, values=STYLES, state="readonly")
+        styles.grid(row=0, column=1, sticky="ew", padx=(12, 0))
+        styles.bind("<<ComboboxSelected>>", lambda _: self.set_look("style", self.style.get()))
+        ttk.Label(box, text="Color").grid(row=1, column=0, sticky="w")
+        self.swatch = tk.Button(box, bg=self.look["color"], activebackground=self.look["color"],
+                                relief="flat", command=self.pick_color)
+        self.swatch.grid(row=1, column=1, sticky="ew", padx=(12, 0), pady=6)
+        self.sliders = {}
+        for row, (key, (low, high)) in enumerate(LIMITS.items(), 2):
+            ttk.Label(box, text=key.capitalize()).grid(row=row, column=0, sticky="w", pady=3)
+            slider = self.sliders[key] = ttk.Scale(
+                box, from_=low, to=high, value=self.look[key],
+                command=lambda v, key=key: self.set_look(key, round(float(v))))
+            slider.grid(row=row, column=1, sticky="ew", padx=(12, 0))
+        ttk.Button(box, text="Reset to default", command=self.reset_look).grid(
+            row=9, columnspan=2, sticky="ew", pady=(8, 0))
         ttk.Label(f, foreground="gray40", justify="left",
                   text="Ctrl+Shift+F8 correct   F9 calibrate   F10 quit").grid(
-            row=7, columnspan=2, sticky="w", pady=(14, 0))
+            row=6, columnspan=2, sticky="w", pady=(14, 0))
 
-    def _make_circle(self):
-        w = self.circle = tk.Toplevel(self.root, bg=self.KEY)
-        w.overrideredirect(True)
-        w.attributes("-topmost", True, "-alpha", 0.55)
-        if WINDOWS:
-            w.attributes("-transparentcolor", self.KEY)
-        self.ring = tk.Canvas(w, bg=self.KEY, highlightthickness=0)
-        self.ring.pack()
-        self.hide_circle()
-        self.set_size(self.size)
-        w.update()
-        if WINDOWS:
-            # Let mouse clicks pass through, never take focus, stay out of Alt+Tab.
-            user32 = ctypes.windll.user32
-            user32.GetAncestor.restype = ctypes.c_void_p
-            hwnd = ctypes.c_void_p(user32.GetAncestor(ctypes.c_void_p(w.winfo_id()), 2))
-            style = user32.GetWindowLongW(hwnd, -20)
-            # WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
-            user32.SetWindowLongW(hwnd, -20, style | 0x80000 | 0x20 | 0x80 | 0x8000000)
+    # ---- circle look ----
 
-    def set_size(self, size):
-        self.size = size
-        edge = max(3, size // 16)
-        self.ring.config(width=size, height=size)
-        self.ring.delete("all")
-        self.ring.create_oval(edge, edge, size - edge, size - edge, outline="#00d0ff", width=edge)
+    def set_look(self, key, value):
+        if self.look[key] == value:
+            return
+        self.look[key] = value
+        if key == "smoothness":
+            self.set_smoothness()
+        else:
+            self.redraw = True  # done once per frame, however fast a slider moves
+        self.preview_until = time.monotonic() + 1.5
+        if self.save_job:
+            self.root.after_cancel(self.save_job)
+        self.save_job = self.root.after(500, self.save_look)
 
-    def hide_circle(self):
-        self.circle.geometry("+-2000+-2000")
+    def set_smoothness(self):
+        level = self.look["smoothness"]
+        self.smooth.set_steadiness(level)
+        self.glide.duration = 0.02 + 0.02 * level
+
+    def pick_color(self):
+        color = colorchooser.askcolor(self.look["color"], parent=self.root, title="Circle color")[1]
+        if color:
+            self.swatch.config(bg=color, activebackground=color)
+            self.set_look("color", color)
+
+    def reset_look(self):
+        for key, value in DEFAULTS.items():
+            self.set_look(key, value)
+        for key, slider in self.sliders.items():
+            slider.set(DEFAULTS[key])
+        self.style.set(DEFAULTS["style"])
+        self.swatch.config(bg=DEFAULTS["color"], activebackground=DEFAULTS["color"])
+
+    def save_look(self):
+        self.save_job = None
+        try:
+            SETTINGS.write_text(json.dumps(self.look, indent=1))
+        except OSError as e:
+            self.note = f"Couldn't save the settings: {e.strerror}"
+
+    def animate(self, now, tracking):
+        """Move and fade the circle a little; runs on every screen refresh or so."""
+        dt, self.last_tick = min(now - self.last_tick, 0.1), now
+        if self.redraw:
+            self.redraw = False
+            self.circle.draw(self.look)
+        preview = self.mode == "track" and not tracking and now < self.preview_until
+        if preview:
+            self.glide.jump(np.array([0.5, 0.5]))
+        if self.mode != "track":
+            self.fade = 0.0  # must not distract while calibrating or correcting
+        else:
+            self.fade = min(1.0, max(0.0, self.fade + (dt if tracking or preview else -dt) / 0.25))
+        x, y = self.glide.step(dt)
+        self.circle.show(x * self.width, y * self.height, self.fade)
+
+    # ---- full-screen windows ----
 
     def _fullscreen(self, color):
         w = tk.Toplevel(self.root, bg=color)
@@ -383,7 +598,6 @@ class App:
         if self.model is None or self.mode != "track":
             return
         self.mode = "correct"
-        self.hide_circle()
         self.shade.deiconify()
         self.shade.lift()
         self.shade.focus_force()
@@ -416,7 +630,6 @@ class App:
         if self.mode != "track":
             return
         self.mode = "calibrate"
-        self.hide_circle()
         self.dots = LENGTHS[self.length.get()]
         self.features, self.targets = [], []
         self.index, self.point = 0, []
@@ -479,7 +692,7 @@ class App:
     def tick(self):
         if self.camera.error:
             self.back_to_tracking()
-            self.hide_circle()
+            self.circle.show(0, 0, 0)
             if not messagebox.askretrycancel("Eye tracker", self.camera.error):
                 return self.quit()
             self.camera = Camera(self.camera.index)
@@ -495,16 +708,15 @@ class App:
                 self.recent.append((seen, features))
         if self.mode == "calibrate":
             self.calibrate(now, fresh, features)
-        elif self.mode == "track" and self.model is not None:
-            if fresh and features is not None:
-                gaze = self.corrections.apply(self.model.predict(features))
-                x, y = np.clip(self.smooth(gaze, seen), 0, 1)
-                self.circle.geometry(f"+{int(x * self.width - self.size / 2)}"
-                                     f"+{int(y * self.height - self.size / 2)}")
-            elif now - self.last_face > 1.0:
-                self.hide_circle()
+        elif self.mode == "track" and self.model is not None and fresh and features is not None:
+            gaze = self.corrections.apply(self.model.predict(features))
+            target = np.clip(self.smooth(gaze, seen), 0, 1)
+            if self.fade == 0:
+                self.glide.jump(target)
+            self.glide.target = target
+        self.animate(now, self.model is not None and now - self.last_face < 1.0)
         self.update_panel(now)
-        self.root.after(10, self.tick)
+        self.root.after(5, self.tick)
 
     def update_panel(self, now):
         if not self.camera.ready:
@@ -541,6 +753,8 @@ class App:
         return False
 
     def quit(self):
+        if self.save_job:
+            self.save_look()
         self.camera.stopping.set()
         self.root.destroy()
 
@@ -548,13 +762,13 @@ class App:
 def main():
     parser = argparse.ArgumentParser(description="Shows a circle where you look.")
     parser.add_argument("--camera", type=int, help="camera number (default: first one that works)")
-    parser.add_argument("--size", type=int, default=110, help="circle size in pixels")
     args = parser.parse_args()
     if WINDOWS:
         ctypes.windll.shcore.SetProcessDpiAwareness(2)  # use real pixels on scaled displays
+        ctypes.windll.winmm.timeBeginPeriod(1)  # fine timers, for a fluid circle
     camera = Camera(args.camera)
     camera.start()
-    app = App(camera, args.size)
+    app = App(camera)
     app.root.mainloop()
     app.camera.stopping.set()
     app.camera.join(timeout=3)
