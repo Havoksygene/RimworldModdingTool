@@ -11,8 +11,12 @@ In the window you can:
 
 - **Calibration length**: longer uses more dots and is usually more accurate. The window shows the
   average error afterwards, so you can compare.
-- **Correct**: if the circle is off somewhere, press it, move the mouse to a spot, look at the pointer
-  and click. Repeat in different places if needed. A new calibration starts without corrections.
+- **Follow the pointer**: after calibrating, move the mouse slowly over the whole screen, borders
+  included, while looking at the pointer. Covered areas turn green. Click to finish. This improves
+  accuracy everywhere and fixes offsets that differ between areas. Repeat it to improve further.
+- **Correct a spot**: if the circle is off somewhere, press it, move the mouse to a spot, look at the pointer
+  and click. Repeat in different places if needed. A new calibration or following the pointer
+  starts without corrections.
 - **Circle**: choose the style (ring, bubble, glow or disc), color, opacity, size and thickness.
   These are remembered.
 - **Smoothness**: higher keeps the circle calmer and glides more softly, but it ignores
@@ -20,6 +24,7 @@ In the window you can:
 
 | Shortcut | |
 |---|---|
+| Ctrl+Shift+F7 | Follow the pointer |
 | Ctrl+Shift+F8 | Correct |
 | Ctrl+Shift+F9 | Calibrate |
 | Ctrl+Shift+F10 | Quit |

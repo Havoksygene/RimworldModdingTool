@@ -1,5 +1,6 @@
 """Webcam eye tracker: shows a see-through circle where you are looking.
 
+Ctrl+Shift+F7  follow the mouse pointer with your eyes, click to finish
 Ctrl+Shift+F8  correct (look at the mouse pointer and click)
 Ctrl+Shift+F9  calibrate
 Ctrl+Shift+F10 quit
@@ -41,7 +42,7 @@ LOOK_SHAPES = slice(9, 23)  # MediaPipe's blink, look-direction, squint and wide
 
 def grid(n):
     """n x n dots in a zigzag, as fractions of the screen."""
-    steps = [0.05 + 0.9 * i / (n - 1) for i in range(n)]
+    steps = [0.03 + 0.94 * i / (n - 1) for i in range(n)]
     return [(x, y) for row, y in enumerate(steps) for x in (steps if row % 2 == 0 else steps[::-1])]
 
 
@@ -132,44 +133,125 @@ class GazeModel:
 
 
 class AverageModel:
-    """The mean of several models is steadier and more accurate than each alone."""
+    """The mean of several models is steadier and more accurate than each alone.
 
-    def __init__(self, models):
-        self.models = models
+    `offsets` is an optional (gaze points, shifts) map of what is still off in each area.
+    """
+
+    REACH = 0.15  # how far one offset point matters, as a fraction of the screen
+
+    def __init__(self, models, offsets=None):
+        self.models, self.offsets = models, offsets
 
     def predict(self, f):
-        return np.mean([m.predict(f) for m in self.models], axis=0).squeeze()
+        gaze = np.mean([m.predict(f) for m in self.models], axis=0)
+        if self.offsets is not None:
+            gaze = self.shift(gaze, *self.offsets)
+        return gaze.squeeze()
+
+    @classmethod
+    def shift(cls, gaze, points, shifts):
+        distance = ((gaze[:, None] - points[None]) ** 2).sum(-1)
+        weight = np.exp(-distance / (2 * cls.REACH ** 2))
+        # The +1 fades the shift out where nothing was measured.
+        return gaze + weight @ shifts / (weight.sum(1, keepdims=True) + 1)
 
 
-def fit_gaze(features, targets, screen):
+RIDGES = (1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1)
+
+
+def held_out_guesses(a, targets, groups):
+    """For every ridge, guesses for each group by a model that never saw that group."""
+    a, middle = a - a.mean(0), targets.mean(0)
+    targets = targets - middle
+    stats = [(len(a[g]), a[g].sum(0), targets[g].sum(0), a[g].T @ a[g], a[g].T @ targets[g])
+             for g in groups]
+    total = [sum(parts) for parts in zip(*stats)]
+    guesses = np.empty((len(RIDGES), *targets.shape))
+    for g, own in zip(groups, stats):
+        n, sum_a, sum_t, aa, at = (t - o for t, o in zip(total, own))
+        values, vectors = np.linalg.eigh(aa - np.outer(sum_a, sum_a) / n)
+        right = vectors.T @ (at - np.outer(sum_a, sum_t) / n)
+        left = (a[g] - sum_a / n) @ vectors
+        for i, ridge in enumerate(RIDGES):
+            guesses[i][g] = left / (np.maximum(values, 0) + ridge * n) @ right + sum_t / n + middle
+    return guesses
+
+
+def fit_gaze(features, targets, groups, screen, use_offsets=False):
     """(model, average error, jitter), the last two in pixels.
 
-    They are measured on dots the model was not trained on, so they are honest estimates.
+    `groups` numbers the samples by dot, or by short stretch of following the pointer. Errors are
+    measured on groups the model was not trained on, so they are honest estimates.
     """
-    features, targets = np.array(features), np.array(targets)
+    features, targets, groups = np.array(features), np.array(targets), np.array(groups)
     screen = np.array(screen)
-    dots = [(targets == dot).all(axis=1) for dot in np.unique(targets, axis=0)]
+    groups = [groups == g for g in np.unique(groups)]
 
-    def dot_error(guesses):
-        return np.mean([np.linalg.norm((np.median(guesses[d], axis=0) - targets[d][0]) * screen)
-                        for d in dots])
+    def misses(guesses):
+        return np.array([np.median((targets - guesses)[g], axis=0) for g in groups])
 
-    models, all_guesses = [], []
+    def error(missed):
+        return float(np.linalg.norm(missed * screen, axis=1).mean())
+
+    models, chosen = [], []
     for curved in (False, True):
-        best = (math.inf, None, None)
-        for ridge in (1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1):
-            guesses = np.empty_like(targets)
-            for d in dots:
-                guesses[d] = GazeModel(features[~d], targets[~d], ridge, curved).predict(features[d])
-            error = dot_error(guesses)
-            if error < best[0]:
-                best = (error, ridge, guesses)
-        models.append(GazeModel(features, targets, best[1], curved))
-        all_guesses.append(best[2])
-    guesses = np.mean(all_guesses, axis=0)
-    jitter = np.mean([np.linalg.norm((guesses[d] - guesses[d].mean(0)) * screen, axis=1).mean()
-                      for d in dots])
-    return AverageModel(models), float(dot_error(guesses)), float(jitter)
+        expanded = GazeModel(features, targets, 1, curved)._expand(features)
+        guesses = held_out_guesses(expanded, targets, groups)
+        best = int(np.argmin([error(misses(g)) for g in guesses]))
+        models.append(GazeModel(features, targets, RIDGES[best], curved))
+        chosen.append(guesses[best])
+    guesses = np.mean(chosen, axis=0)
+    missed = misses(guesses)
+    wobble = targets - guesses
+    jitter = np.mean([np.linalg.norm((wobble[g] - wobble[g].mean(0)) * screen, axis=1).mean()
+                      for g in groups])
+    if not use_offsets:
+        return AverageModel(models), error(missed), float(jitter)
+    points = np.array([np.median(guesses[g], axis=0) for g in groups])
+    others = ~np.eye(len(points), dtype=bool)
+    after = np.array([missed[i] + points[i] - AverageModel.shift(
+        points[i:i + 1], points[others[i]], missed[others[i]])[0] for i in range(len(points))])
+    return AverageModel(models, (points, missed)), error(after), float(jitter)
+
+
+def match_pointer(looks, path, model):
+    """Pair eye samples with where the pointer was: (features, targets, times).
+
+    looks: [(time, features)], path: [(time, x, y)]. Eyes and pointer are never exactly in step
+    and the camera adds delay, so the best time shift is searched for. Moments where the eyes
+    were clearly elsewhere, or the pointer raced, are dropped.
+    """
+    path = np.array(path)
+    times = np.array([t for t, _ in looks])
+    features = np.array([f for _, f in looks])
+    keep = (times > path[0, 0] + 0.5) & (times < path[-1, 0] - 0.3)
+    times, features = times[keep], features[keep]
+    if len(times) < 60:
+        return None
+    guess = np.column_stack([model.predict(features), np.ones(len(times))])
+
+    def pointer(at):
+        return np.column_stack([np.interp(at, path[:, 0], path[:, i]) for i in (1, 2)])
+
+    best = None
+    for lag in sorted(np.arange(-6, 7) * 0.05, key=abs):
+        targets = pointer(times + lag)
+        fit = np.linalg.lstsq(guess, targets, rcond=None)[0]
+        miss = np.linalg.norm(guess @ fit - targets, axis=1)
+        if best is None or np.median(miss) < best[0] * 0.98:
+            best = (np.median(miss), lag, targets, miss)
+    middle, lag, targets, miss = best
+    speed = np.linalg.norm(pointer(times + lag + 0.05) - pointer(times + lag - 0.05), axis=1) / 0.1
+    keep = (miss < 3 * middle + 1e-6) & (speed < 1.0)
+    # Resting in one place must not outweigh the rest of the screen.
+    cells = (np.clip(targets, 0, 0.999) * [12, 8]).astype(int) @ [1, 12]
+    for cell in np.unique(cells[keep]):
+        here = np.flatnonzero(keep & (cells == cell))
+        if len(here) > 40:
+            keep[here] = False
+            keep[here[np.linspace(0, len(here) - 1, 40).astype(int)]] = True
+    return (features[keep], targets[keep], times[keep]) if keep.sum() >= 60 else None
 
 
 class Corrections:
@@ -489,7 +571,7 @@ class App:
         self.look = load_settings()
         self.root = tk.Tk()
         self.width, self.height = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-        self.mode = "track"  # or "calibrate" / "correct"
+        self.mode = "track"  # or "calibrate" / "correct" / "follow"
         self.model, self.error = None, 0
         self.corrections = Corrections()
         self.fixation = Fixation()
@@ -531,14 +613,17 @@ class App:
         ttk.Button(f, text="Calibrate", command=self.start_calibration).grid(
             row=2, columnspan=2, sticky="ew", pady=(6, 14))
 
-        self.correct_button = ttk.Button(f, text="Correct: look at a spot and click it",
+        self.correct_button = ttk.Button(f, text="Correct a spot: look at it and click",
                                          command=self.start_correction)
-        self.correct_button.grid(row=3, columnspan=2, sticky="ew")
+        self.correct_button.grid(row=4, columnspan=2, sticky="ew", pady=(4, 0))
+        self.follow_button = ttk.Button(f, text="Follow the pointer: improves the whole screen",
+                                        command=self.start_follow)
+        self.follow_button.grid(row=3, columnspan=2, sticky="ew")
         self.clear_button = ttk.Button(f, text="Remove corrections", command=self.clear_corrections)
-        self.clear_button.grid(row=4, columnspan=2, sticky="ew", pady=(4, 14))
+        self.clear_button.grid(row=5, columnspan=2, sticky="ew", pady=(4, 14))
 
         box = ttk.LabelFrame(f, text="Circle", padding=10)
-        box.grid(row=5, columnspan=2, sticky="ew")
+        box.grid(row=6, columnspan=2, sticky="ew")
         box.columnconfigure(1, weight=1)
         ttk.Label(box, text="Style").grid(row=0, column=0, sticky="w")
         self.style = tk.StringVar(value=self.look["style"])
@@ -559,8 +644,8 @@ class App:
         ttk.Button(box, text="Reset to default", command=self.reset_look).grid(
             row=9, columnspan=2, sticky="ew", pady=(8, 0))
         ttk.Label(f, foreground="gray40", justify="left",
-                  text="Ctrl+Shift+F8 correct   F9 calibrate   F10 quit").grid(
-            row=6, columnspan=2, sticky="w", pady=(14, 0))
+                  text="Ctrl+Shift+  F7 follow   F8 correct   F9 calibrate   F10 quit").grid(
+            row=7, columnspan=2, sticky="w", pady=(14, 0))
 
     # ---- circle look ----
 
@@ -639,8 +724,8 @@ class App:
         w = self.shade = self._fullscreen("black")
         w.attributes("-alpha", 0.3)
         w.config(cursor="crosshair")
-        w.bind("<Button-1>", self.correction_click)
-        w.bind("<Button-3>", lambda _: self.back_to_tracking("Cancelled."))
+        self.map = tk.Canvas(w, bg="black", highlightthickness=0)
+        self.map.pack(fill="both", expand=True)
         h = self.hint = tk.Toplevel(self.root, bg="#202020")
         h.withdraw()
         h.overrideredirect(True)
@@ -648,6 +733,9 @@ class App:
         self.hint_text = tk.StringVar()
         tk.Label(h, textvariable=self.hint_text, bg="#202020", fg="white", padx=20, pady=10,
                  font=("Segoe UI", 14)).pack()
+        for window in (w, h):
+            window.bind("<Button-1>", self.shade_click)
+            window.bind("<Button-3>", lambda _: self.back_to_tracking("Cancelled."))
 
     def back_to_tracking(self, note=""):
         self.window.withdraw()
@@ -658,31 +746,104 @@ class App:
 
     # ---- correction ----
 
-    def start_correction(self):
-        if self.model is None or self.mode != "track":
-            return
-        self.mode = "correct"
+    def open_shade(self, mode, text):
+        self.mode = mode
+        self.map.delete("all")
         self.shade.deiconify()
         self.shade.lift()
         self.shade.focus_force()
-        self.show_hint("Move the mouse to a spot, look at the pointer, then click.  Esc = cancel")
-
-    def show_hint(self, text):
         self.hint_text.set(text)
-        self.hint.update_idletasks()
-        self.hint.geometry(f"+{(self.width - self.hint.winfo_reqwidth()) // 2}+20")
+        self.place_hint()
         self.hint.deiconify()
         self.hint.lift()
+
+    def place_hint(self):
+        """Top of the screen, or the bottom while the pointer is near the top."""
+        self.hint.update_idletasks()
+        low = self.root.winfo_pointery() < self.height * 0.3
+        self.hint.geometry(f"+{(self.width - self.hint.winfo_reqwidth()) // 2}"
+                           f"+{self.height - self.hint.winfo_reqheight() - 60 if low else 20}")
+
+    def shade_click(self, event):
+        if self.mode == "correct":
+            self.correction_click(event)
+        elif self.mode == "follow":
+            self.finish_follow()
+
+    def start_correction(self):
+        if self.model is not None and self.mode == "track":
+            self.open_shade("correct", "Move the mouse to a spot, look at the pointer, then click."
+                                       "  Esc = cancel")
 
     def correction_click(self, event):
         now = time.monotonic()
         looks = [f for t, f in self.recent if now - t < 0.5]
         if len(looks) < 4:
-            self.show_hint("I couldn't see your eyes. Keep looking at the pointer and click again.")
+            self.hint_text.set("I couldn't see your eyes. Keep looking at the pointer and click again.")
             return
         raw = np.median(self.model.predict(np.array(looks)), axis=0)
         self.corrections.add(raw, (event.x_root / self.width, event.y_root / self.height))
         self.back_to_tracking("Correction added.")
+
+    # ---- following the pointer ----
+
+    MAP = (8, 5)  # areas shown while following
+
+    def start_follow(self):
+        if self.model is None or self.mode != "track":
+            return
+        self.looks, self.path = [], []
+        self.visits = np.zeros(self.MAP, int)
+        self.open_shade("follow", "")
+
+    def follow(self, now, fresh, features):
+        """Record eyes and pointer; areas light up once they have enough samples."""
+        x, y = self.root.winfo_pointerxy()
+        x, y = min(max(x / self.width, 0), 1), min(max(y / self.height, 0), 1)
+        self.path.append((now, x, y))
+        if fresh and features is not None:
+            self.looks.append((self.seen, features))
+            columns, rows = self.MAP
+            i, j = min(int(x * columns), columns - 1), min(int(y * rows), rows - 1)
+            self.visits[i, j] += 1
+            if self.visits[i, j] == 12:
+                w, h = self.width / columns, self.height / rows
+                self.map.create_rectangle(i * w, j * h, (i + 1) * w, (j + 1) * h,
+                                          fill="#007040", outline="")
+        done = (self.visits >= 12).mean()
+        if now - self.last_face > 1.0:
+            text = "I can't see your face."
+        elif done < 1:
+            text = ("Move the mouse slowly over the whole screen and keep looking at the pointer."
+                    f"  {done:.0%} covered.  Click to finish, Esc = cancel")
+        else:
+            text = "Whole screen covered. Click to finish, or go on for more accuracy."
+        if text != self.hint_text.get():
+            self.hint_text.set(text)
+        self.place_hint()
+
+    def finish_follow(self):
+        matched = match_pointer(self.looks, self.path, self.model) if self.looks else None
+        if matched is None:
+            self.back_to_tracking("Not enough to learn from. Follow slowly for at least 20 seconds.")
+            return
+        self.hint_text.set("Working...")
+        self.hint.update_idletasks()
+        features, targets, times = matched
+        # Short stretches of time play the role that dots have in calibration.
+        stretch = max(0.5, (times[-1] - times[0]) / 40)
+        groups = max(self.groups) + 1 + ((times - times[0]) / stretch).astype(int)
+        self.features += list(features)
+        self.targets += [tuple(t) for t in targets]
+        self.groups += groups.tolist()
+        self.followed = True
+        self.learn()
+        self.back_to_tracking("Learned from the pointer. You can repeat this to improve further.")
+
+    def learn(self):
+        self.model, self.error, self.fixation.jitter = fit_gaze(
+            self.features, self.targets, self.groups, (self.width, self.height), self.followed)
+        self.corrections = Corrections()
 
     def clear_corrections(self):
         self.corrections = Corrections()
@@ -695,7 +856,7 @@ class App:
             return
         self.mode = "calibrate"
         self.dots = LENGTHS[self.length.get()]
-        self.features, self.targets = [], []
+        self.new_samples = []  # (features, dot)
         self.index, self.point = 0, []
         self.point_start = None
         self.window.deiconify()
@@ -720,13 +881,14 @@ class App:
         points = np.array(self.point)
         distance = np.linalg.norm(points - np.median(points, axis=0), axis=1)
         points = points[np.argsort(distance)[:max(1, len(points) * 3 // 4)]]
-        self.features += list(points)
-        self.targets += [self.dots[self.index]] * len(points)
+        self.new_samples += [(p, self.dots[self.index]) for p in points]
         self.index, self.point, self.point_start = self.index + 1, [], now
         if self.index == len(self.dots):
-            self.model, self.error, self.fixation.jitter = fit_gaze(
-                self.features, self.targets, (self.width, self.height))
-            self.corrections = Corrections()
+            self.features = [f for f, _ in self.new_samples]
+            self.targets = [dot for _, dot in self.new_samples]
+            self.groups = [self.dots.index(dot) for dot in self.targets]
+            self.followed = False
+            self.learn()
             self.back_to_tracking()
 
     def draw_dot(self, progress, face_visible):
@@ -772,6 +934,8 @@ class App:
                 self.recent.append((seen, features))
         if self.mode == "calibrate":
             self.calibrate(now, fresh, features)
+        elif self.mode == "follow":
+            self.follow(now, fresh, features)
         elif self.mode == "track" and self.model is not None and fresh and features is not None:
             gaze = self.corrections.apply(self.model.predict(features))
             screen = np.array([self.width, self.height])
@@ -791,13 +955,14 @@ class App:
         elif self.model is None:
             text = "Ready. Press Calibrate to begin."
         else:
-            text = f"Tracking. Average error about {self.error:.0f} pixels after calibration."
+            text = f"Tracking. Average error about {self.error:.0f} pixels."
             if self.corrections.items:
                 text += f" Corrections: {len(self.corrections.items)}."
         text = f"{text}\n{self.note}"
         if text != self.status.get():
             self.status.set(text)
-        self.correct_button.state(["disabled" if self.model is None else "!disabled"])
+        for button in (self.follow_button, self.correct_button):
+            button.state(["disabled" if self.model is None else "!disabled"])
         self.clear_button.state(["!disabled" if self.corrections.items else "disabled"])
 
     def hotkeys(self):
@@ -806,7 +971,7 @@ class App:
             return False
         down = lambda key: ctypes.windll.user32.GetAsyncKeyState(key) & 0x8000
         held = down(0x11) and down(0x10)  # Ctrl + Shift
-        keys = {key for key in (0x77, 0x78, 0x79) if held and down(key)}
+        keys = {key for key in (0x76, 0x77, 0x78, 0x79) if held and down(key)}
         pressed, self.keys_down = keys - self.keys_down, keys
         if 0x79 in pressed:
             self.quit()
@@ -815,6 +980,8 @@ class App:
             self.start_calibration()
         elif 0x77 in pressed:
             self.start_correction()
+        elif 0x76 in pressed:
+            self.start_follow()
         return False
 
     def quit(self):
